@@ -4,22 +4,6 @@
  *  免费额度：每天 500 万次读取 / 10 万次写入 / 5GB 存储（无需信用卡）
  * ========================================================= */
 
-/* 建表语句（首次访问自动执行，不用手动建） */
-const SCHEMA = [
-  "CREATE TABLE IF NOT EXISTS comments (",
-  "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
-  "  slug TEXT NOT NULL,",
-  "  nick TEXT NOT NULL,",
-  "  email TEXT,",
-  "  content TEXT NOT NULL,",
-  "  ip TEXT,",
-  "  status INTEGER NOT NULL DEFAULT 1,",
-  "  created_at INTEGER NOT NULL",
-  ");",
-  "CREATE INDEX IF NOT EXISTS idx_slug ON comments(slug);",
-  "CREATE INDEX IF NOT EXISTS idx_time ON comments(created_at);"
-].join("\n");
-
 const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET,POST,DELETE,OPTIONS",
@@ -33,7 +17,9 @@ function json(data, status) {
     status: status,
     headers: Object.assign({}, CORS, {
       "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store"
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "strict-origin-when-cross-origin"
     })
   });
 }
@@ -84,7 +70,8 @@ function getIP(req) {
 
 /* HMAC 签名（管理员令牌） */
 async function sign(env, msg) {
-  var secret = env.SECRET || (env.ADMIN_PASSWORD || "moll") + "|salt";
+  if (!env.SECRET) throw new Error("SECRET is not configured");
+  var secret = env.SECRET;
   var key = await crypto.subtle.importKey(
     "raw", new TextEncoder().encode(secret),
     { name: "HMAC", hash: "SHA-256" }, false, ["sign"]
@@ -97,7 +84,7 @@ async function sign(env, msg) {
 }
 
 async function isAdmin(req, env) {
-  if (!env.ADMIN_PASSWORD) return false;
+  if (!env.ADMIN_PASSWORD || !env.SECRET) return false;
   var h = req.headers.get("Authorization") || "";
   if (h.indexOf("Bearer ") !== 0) return false;
   var tok = h.slice(7);
@@ -128,9 +115,40 @@ async function listComments(req, url, env) {
 }
 
 /* ---------- 发表 ---------- */
+async function readJsonLimited(req, maxBytes) {
+  var length = Number(req.headers.get("Content-Length") || 0);
+  if (length > maxBytes) return { error: "请求内容过大", status: 413 };
+  var reader = req.body ? req.body.getReader() : null;
+  var chunks = [];
+  var total = 0;
+  if (reader) {
+    while (true) {
+      var part = await reader.read();
+      if (part.done) break;
+      total += part.value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch (e) {}
+        return { error: "请求内容过大", status: 413 };
+      }
+      chunks.push(part.value);
+    }
+  }
+  var bytes = new Uint8Array(total);
+  var offset = 0;
+  for (var i = 0; i < chunks.length; i++) {
+    bytes.set(chunks[i], offset);
+    offset += chunks[i].byteLength;
+  }
+  var raw = new TextDecoder().decode(bytes);
+  try { return { body: JSON.parse(raw) }; }
+  catch (e) { return { error: "格式错误", status: 400 }; }
+}
+
 async function postComment(req, env) {
-  var body;
-  try { body = await req.json(); } catch (e) { return json({ error: "格式错误" }, 400); }
+  var parsed = await readJsonLimited(req, 8192);
+  if (parsed.error) return json({ error: parsed.error }, parsed.status);
+  var body = parsed.body;
+  if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "格式错误" }, 400);
 
   var slug = String(body.slug || "").slice(0, 200);
   var nick = String(body.nick || "").trim().slice(0, 24);
@@ -169,13 +187,24 @@ async function postComment(req, env) {
 
 /* ---------- 管理员登录 ---------- */
 async function adminLogin(req, env) {
-  if (!env.ADMIN_PASSWORD) {
-    return json({ error: "服务器未设置 ADMIN_PASSWORD" }, 500);
+  if (!env.ADMIN_PASSWORD || !env.SECRET) {
+    return json({ error: "服务器未配置管理员认证密钥" }, 500);
   }
-  var body;
-  try { body = await req.json(); } catch (e) { return json({ error: "格式错误" }, 400); }
-  if (body.password !== env.ADMIN_PASSWORD) return json({ error: "密码错误" }, 401);
-  var exp = Date.now() + 7 * 24 * 3600 * 1000;
+  var parsed = await readJsonLimited(req, 2048);
+  if (parsed.error) return json({ error: parsed.error }, parsed.status);
+  var body = parsed.body;
+  if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "格式错误" }, 400);
+  var ip = getIP(req);
+  var now = Date.now();
+  await env.DB.prepare("DELETE FROM admin_login_attempts WHERE created_at<?").bind(now - 24 * 60 * 60 * 1000).run();
+  var attempts = await env.DB.prepare("SELECT COUNT(*) AS c FROM admin_login_attempts WHERE ip=? AND created_at>?").bind(ip, now - 15 * 60 * 1000).first();
+  if (attempts && attempts.c >= 5) return json({ error: "尝试次数过多，请 15 分钟后再试" }, 429);
+  if (body.password !== env.ADMIN_PASSWORD) {
+    await env.DB.prepare("INSERT INTO admin_login_attempts (ip, created_at) VALUES (?,?)").bind(ip, now).run();
+    return json({ error: "密码错误" }, 401);
+  }
+  await env.DB.prepare("DELETE FROM admin_login_attempts WHERE ip=?").bind(ip).run();
+  var exp = Date.now() + 24 * 3600 * 1000;
   var sig = await sign(env, "admin|" + exp);
   return json({ ok: true, token: exp + "." + sig });
 }
@@ -298,20 +327,40 @@ const WIDGET = [
 "  function render(list){",
 "    var el = document.getElementById('mc-list');",
 "    if(!list.length){ el.innerHTML = '<div class=\"mc-empty\">还没有评论，来抢第一个 👋</div>'; return; }",
-"    var h = '';",
+"    el.textContent = '';",
 "    for(var i=0;i<list.length;i++){",
 "      var c = list[i];",
-"      h += '<div class=\"mc-item\">' +",
-"        '<div class=\"mc-top\">' +",
-"          '<span class=\"mc-av\">' + initial(c.nick) + '</span>' +",
-"          '<span class=\"mc-nick\">' + c.nick + '</span>' +",
-"          '<span class=\"mc-time\">' + c.time + '</span>' +",
-"          (TOKEN ? '<button class=\"mc-del\" data-id=\"' + c.id + '\">删除</button>' : '') +",
-"        '</div>' +",
-"        '<div class=\"mc-body\">' + c.html + '</div>' +",
-"      '</div>';",
+"      var item = document.createElement('div');",
+"      item.className = 'mc-item';",
+"      var top = document.createElement('div');",
+"      top.className = 'mc-top';",
+"      var avatar = document.createElement('span');",
+"      avatar.className = 'mc-av';",
+"      avatar.textContent = initial(c.nick);",
+"      var nick = document.createElement('span');",
+"      nick.className = 'mc-nick';",
+"      nick.textContent = c.nick == null ? '' : String(c.nick);",
+"      var time = document.createElement('span');",
+"      time.className = 'mc-time';",
+"      time.textContent = c.time == null ? '' : String(c.time);",
+"      top.appendChild(avatar);",
+"      top.appendChild(nick);",
+"      top.appendChild(time);",
+"      if(TOKEN){",
+"        var del = document.createElement('button');",
+"        del.className = 'mc-del';",
+"        del.textContent = '删除';",
+"        del.setAttribute('data-id', String(Number(c.id) || 0));",
+"        top.appendChild(del);",
+"      }",
+"      var body = document.createElement('div');",
+"      body.className = 'mc-body';",
+"      /* c.html is generated server-side from escaped comment text by md(). */",
+"      body.innerHTML = typeof c.html === 'string' ? c.html : '';",
+"      item.appendChild(top);",
+"      item.appendChild(body);",
+"      el.appendChild(item);",
 "    }",
-"    el.innerHTML = h;",
 "    if(TOKEN){",
 "      var btns = el.getElementsByClassName('mc-del');",
 "      for(var j=0;j<btns.length;j++){",
@@ -432,30 +481,24 @@ export default {
         return new Response(WIDGET, {
           headers: Object.assign({}, CORS, {
             "Content-Type": "application/javascript; charset=utf-8",
-            "Cache-Control": "public, max-age=3600"
+            "Cache-Control": "public, max-age=3600",
+            "X-Content-Type-Options": "nosniff"
           })
         });
-      }
-
-      /* 建表（首次访问时执行，之后跳过） */
-      if (p === "/api/init") {
-        await env.DB.prepare(SCHEMA).run();
-        return json({ ok: true, msg: "数据表已创建" });
       }
 
       if (p === "/api/comments") {
         if (request.method === "GET") return await listComments(request, url, env);
         if (request.method === "POST") return await postComment(request, env);
       }
-      if (p === "/api/admin/login") return await adminLogin(request, env);
-      if (p === "/api/admin/delete" && request.method === "DELETE") {
-        return await adminDelete(request, url, env);
-      }
-      if (p === "/api/admin/stats") return await adminStats(request, env);
-
-      return json({ error: "未知接口：" + p }, 404);
+      if (p === "/api/admin/login" && request.method === "POST") return await adminLogin(request, env);
+      if (p === "/api/admin/delete" && request.method === "DELETE") return await adminDelete(request, url, env);
+      if (p === "/api/admin/stats" && request.method === "GET") return await adminStats(request, env);
+      if (p === "/api/comments" || p === "/api/admin/login" || p === "/api/admin/delete" || p === "/api/admin/stats") return json({ error: "方法不允许" }, 405);
+      return json({ error: "未知接口" }, 404);
     } catch (e) {
-      return json({ error: String(e && e.message ? e.message : e) }, 500);
+      console.error("Comment API error:", e);
+      return json({ error: "服务器内部错误" }, 500);
     }
   }
 };

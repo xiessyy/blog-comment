@@ -1,4 +1,4 @@
-name = "blog-comment"
+name = "xiessyy-blog"
 main = "worker.js"
 compatibility_date = "2024-09-23"
 send_metrics = false
@@ -7,3 +7,9 @@ send_metrics = false
 binding = "DB"
 database_name = "blog-comment"
 database_id = "746bef34-385a-4abc-83fc-0819241b87a9"
+migrations_dir = "migrations"
+
+[[previews.d1_databases]]
+binding = "DB"
+database_name = "blog-comment-preview"
+database_id = "4a980895-5e9e-4b6d-b076-9a6983f22e57"
