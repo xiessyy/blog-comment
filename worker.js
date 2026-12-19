@@ -128,9 +128,20 @@ async function listComments(req, url, env) {
 }
 
 /* ---------- 发表 ---------- */
+async function readJsonLimited(req, maxBytes) {
+  var length = Number(req.headers.get("Content-Length") || 0);
+  if (length > maxBytes) return { error: "请求内容过大", status: 413 };
+  var raw = await req.text();
+  if (new TextEncoder().encode(raw).byteLength > maxBytes) return { error: "请求内容过大", status: 413 };
+  try { return { body: JSON.parse(raw) }; }
+  catch (e) { return { error: "格式错误", status: 400 }; }
+}
+
 async function postComment(req, env) {
-  var body;
-  try { body = await req.json(); } catch (e) { return json({ error: "格式错误" }, 400); }
+  var parsed = await readJsonLimited(req, 8192);
+  if (parsed.error) return json({ error: parsed.error }, parsed.status);
+  var body = parsed.body;
+  if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "格式错误" }, 400);
 
   var slug = String(body.slug || "").slice(0, 200);
   var nick = String(body.nick || "").trim().slice(0, 24);
@@ -172,9 +183,19 @@ async function adminLogin(req, env) {
   if (!env.ADMIN_PASSWORD) {
     return json({ error: "服务器未设置 ADMIN_PASSWORD" }, 500);
   }
-  var body;
-  try { body = await req.json(); } catch (e) { return json({ error: "格式错误" }, 400); }
-  if (body.password !== env.ADMIN_PASSWORD) return json({ error: "密码错误" }, 401);
+  var parsed = await readJsonLimited(req, 2048);
+  if (parsed.error) return json({ error: parsed.error }, parsed.status);
+  var body = parsed.body;
+  if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "格式错误" }, 400);
+  var ip = getIP(req);
+  var now = Date.now();
+  var attempts = await env.DB.prepare("SELECT COUNT(*) AS c FROM admin_login_attempts WHERE ip=? AND created_at>?").bind(ip, now - 15 * 60 * 1000).first();
+  if (attempts && attempts.c >= 5) return json({ error: "尝试次数过多，请 15 分钟后再试" }, 429);
+  if (body.password !== env.ADMIN_PASSWORD) {
+    await env.DB.prepare("INSERT INTO admin_login_attempts (ip, created_at) VALUES (?,?)").bind(ip, now).run();
+    return json({ error: "密码错误" }, 401);
+  }
+  await env.DB.prepare("DELETE FROM admin_login_attempts WHERE ip=?").bind(ip).run();
   var exp = Date.now() + 7 * 24 * 3600 * 1000;
   var sig = await sign(env, "admin|" + exp);
   return json({ ok: true, token: exp + "." + sig });
@@ -298,20 +319,40 @@ const WIDGET = [
 "  function render(list){",
 "    var el = document.getElementById('mc-list');",
 "    if(!list.length){ el.innerHTML = '<div class=\"mc-empty\">还没有评论，来抢第一个 👋</div>'; return; }",
-"    var h = '';",
+"    el.textContent = '';",
 "    for(var i=0;i<list.length;i++){",
 "      var c = list[i];",
-"      h += '<div class=\"mc-item\">' +",
-"        '<div class=\"mc-top\">' +",
-"          '<span class=\"mc-av\">' + initial(c.nick) + '</span>' +",
-"          '<span class=\"mc-nick\">' + c.nick + '</span>' +",
-"          '<span class=\"mc-time\">' + c.time + '</span>' +",
-"          (TOKEN ? '<button class=\"mc-del\" data-id=\"' + c.id + '\">删除</button>' : '') +",
-"        '</div>' +",
-"        '<div class=\"mc-body\">' + c.html + '</div>' +",
-"      '</div>';",
+"      var item = document.createElement('div');",
+"      item.className = 'mc-item';",
+"      var top = document.createElement('div');",
+"      top.className = 'mc-top';",
+"      var avatar = document.createElement('span');",
+"      avatar.className = 'mc-av';",
+"      avatar.textContent = initial(c.nick);",
+"      var nick = document.createElement('span');",
+"      nick.className = 'mc-nick';",
+"      nick.textContent = c.nick == null ? '' : String(c.nick);",
+"      var time = document.createElement('span');",
+"      time.className = 'mc-time';",
+"      time.textContent = c.time == null ? '' : String(c.time);",
+"      top.appendChild(avatar);",
+"      top.appendChild(nick);",
+"      top.appendChild(time);",
+"      if(TOKEN){",
+"        var del = document.createElement('button');",
+"        del.className = 'mc-del';",
+"        del.textContent = '删除';",
+"        del.setAttribute('data-id', String(Number(c.id) || 0));",
+"        top.appendChild(del);",
+"      }",
+"      var body = document.createElement('div');",
+"      body.className = 'mc-body';",
+"      /* c.html is generated server-side from escaped comment text by md(). */",
+"      body.innerHTML = typeof c.html === 'string' ? c.html : '';",
+"      item.appendChild(top);",
+"      item.appendChild(body);",
+"      el.appendChild(item);",
 "    }",
-"    el.innerHTML = h;",
 "    if(TOKEN){",
 "      var btns = el.getElementsByClassName('mc-del');",
 "      for(var j=0;j<btns.length;j++){",
@@ -437,25 +478,18 @@ export default {
         });
       }
 
-      /* 建表（首次访问时执行，之后跳过） */
-      if (p === "/api/init") {
-        await env.DB.prepare(SCHEMA).run();
-        return json({ ok: true, msg: "数据表已创建" });
-      }
-
       if (p === "/api/comments") {
         if (request.method === "GET") return await listComments(request, url, env);
         if (request.method === "POST") return await postComment(request, env);
       }
-      if (p === "/api/admin/login") return await adminLogin(request, env);
-      if (p === "/api/admin/delete" && request.method === "DELETE") {
-        return await adminDelete(request, url, env);
-      }
-      if (p === "/api/admin/stats") return await adminStats(request, env);
-
-      return json({ error: "未知接口：" + p }, 404);
+      if (p === "/api/admin/login" && request.method === "POST") return await adminLogin(request, env);
+      if (p === "/api/admin/delete" && request.method === "DELETE") return await adminDelete(request, url, env);
+      if (p === "/api/admin/stats" && request.method === "GET") return await adminStats(request, env);
+      if (p === "/api/comments" || p === "/api/admin/login" || p === "/api/admin/delete" || p === "/api/admin/stats") return json({ error: "方法不允许" }, 405);
+      return json({ error: "未知接口" }, 404);
     } catch (e) {
-      return json({ error: String(e && e.message ? e.message : e) }, 500);
+      console.error("Comment API error:", e);
+      return json({ error: "服务器内部错误" }, 500);
     }
   }
 };
