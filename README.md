@@ -44,7 +44,7 @@ node --check worker.js
 npx wrangler deploy
 ```
 
-部署前确认 `wrangler.toml` 的 Worker 名称、D1 数据库与线上自定义域名绑定一致。当前配置保留 `blog-comment` 名称，**不要直接改名为另一个 Worker**，否则可能部署到新 Worker 而不接管现有 API 域名。
+部署前确认 `wrangler.toml` 的 Worker 名称、D1 数据库与线上自定义域名绑定一致。Wrangler 的 Worker 名称配置为 `xiessyy-blog`，与当前绑定 `api.xiessyy.eu.cc` 的生产 Worker 对齐。仓库名仍为 `blog-comment`，两者不必相同。不要删除旧的 `blog-comment` Worker；应先确认其无流量与其他消费者，再单独下线。
 
 ## API
 
