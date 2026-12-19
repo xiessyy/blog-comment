@@ -1,4 +1,4 @@
-name = "blog-comment"
+name = "xiessyy-blog"
 main = "worker.js"
 compatibility_date = "2026-12-19"
 send_metrics = false
