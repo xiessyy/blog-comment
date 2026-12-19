@@ -131,8 +131,28 @@ async function listComments(req, url, env) {
 async function readJsonLimited(req, maxBytes) {
   var length = Number(req.headers.get("Content-Length") || 0);
   if (length > maxBytes) return { error: "请求内容过大", status: 413 };
-  var raw = await req.text();
-  if (new TextEncoder().encode(raw).byteLength > maxBytes) return { error: "请求内容过大", status: 413 };
+  var reader = req.body ? req.body.getReader() : null;
+  var chunks = [];
+  var total = 0;
+  if (reader) {
+    while (true) {
+      var part = await reader.read();
+      if (part.done) break;
+      total += part.value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch (e) {}
+        return { error: "请求内容过大", status: 413 };
+      }
+      chunks.push(part.value);
+    }
+  }
+  var bytes = new Uint8Array(total);
+  var offset = 0;
+  for (var i = 0; i < chunks.length; i++) {
+    bytes.set(chunks[i], offset);
+    offset += chunks[i].byteLength;
+  }
+  var raw = new TextDecoder().decode(bytes);
   try { return { body: JSON.parse(raw) }; }
   catch (e) { return { error: "格式错误", status: 400 }; }
 }
@@ -189,6 +209,7 @@ async function adminLogin(req, env) {
   if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "格式错误" }, 400);
   var ip = getIP(req);
   var now = Date.now();
+  await env.DB.prepare("DELETE FROM admin_login_attempts WHERE created_at<?").bind(now - 24 * 60 * 60 * 1000).run();
   var attempts = await env.DB.prepare("SELECT COUNT(*) AS c FROM admin_login_attempts WHERE ip=? AND created_at>?").bind(ip, now - 15 * 60 * 1000).first();
   if (attempts && attempts.c >= 5) return json({ error: "尝试次数过多，请 15 分钟后再试" }, 429);
   if (body.password !== env.ADMIN_PASSWORD) {
