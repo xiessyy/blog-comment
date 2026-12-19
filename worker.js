@@ -70,7 +70,8 @@ function getIP(req) {
 
 /* HMAC 签名（管理员令牌） */
 async function sign(env, msg) {
-  var secret = env.SECRET || (env.ADMIN_PASSWORD || "moll") + "|salt";
+  if (!env.SECRET) throw new Error("SECRET is not configured");
+  var secret = env.SECRET;
   var key = await crypto.subtle.importKey(
     "raw", new TextEncoder().encode(secret),
     { name: "HMAC", hash: "SHA-256" }, false, ["sign"]
@@ -83,7 +84,7 @@ async function sign(env, msg) {
 }
 
 async function isAdmin(req, env) {
-  if (!env.ADMIN_PASSWORD) return false;
+  if (!env.ADMIN_PASSWORD || !env.SECRET) return false;
   var h = req.headers.get("Authorization") || "";
   if (h.indexOf("Bearer ") !== 0) return false;
   var tok = h.slice(7);
@@ -186,8 +187,8 @@ async function postComment(req, env) {
 
 /* ---------- 管理员登录 ---------- */
 async function adminLogin(req, env) {
-  if (!env.ADMIN_PASSWORD) {
-    return json({ error: "服务器未设置 ADMIN_PASSWORD" }, 500);
+  if (!env.ADMIN_PASSWORD || !env.SECRET) {
+    return json({ error: "服务器未配置管理员认证密钥" }, 500);
   }
   var parsed = await readJsonLimited(req, 2048);
   if (parsed.error) return json({ error: parsed.error }, parsed.status);
