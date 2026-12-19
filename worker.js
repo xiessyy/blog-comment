@@ -4,22 +4,6 @@
  *  免费额度：每天 500 万次读取 / 10 万次写入 / 5GB 存储（无需信用卡）
  * ========================================================= */
 
-/* 建表语句（首次访问自动执行，不用手动建） */
-const SCHEMA = [
-  "CREATE TABLE IF NOT EXISTS comments (",
-  "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
-  "  slug TEXT NOT NULL,",
-  "  nick TEXT NOT NULL,",
-  "  email TEXT,",
-  "  content TEXT NOT NULL,",
-  "  ip TEXT,",
-  "  status INTEGER NOT NULL DEFAULT 1,",
-  "  created_at INTEGER NOT NULL",
-  ");",
-  "CREATE INDEX IF NOT EXISTS idx_slug ON comments(slug);",
-  "CREATE INDEX IF NOT EXISTS idx_time ON comments(created_at);"
-].join("\n");
-
 const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET,POST,DELETE,OPTIONS",
@@ -33,7 +17,9 @@ function json(data, status) {
     status: status,
     headers: Object.assign({}, CORS, {
       "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store"
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "strict-origin-when-cross-origin"
     })
   });
 }
@@ -217,7 +203,7 @@ async function adminLogin(req, env) {
     return json({ error: "密码错误" }, 401);
   }
   await env.DB.prepare("DELETE FROM admin_login_attempts WHERE ip=?").bind(ip).run();
-  var exp = Date.now() + 7 * 24 * 3600 * 1000;
+  var exp = Date.now() + 24 * 3600 * 1000;
   var sig = await sign(env, "admin|" + exp);
   return json({ ok: true, token: exp + "." + sig });
 }
@@ -494,7 +480,8 @@ export default {
         return new Response(WIDGET, {
           headers: Object.assign({}, CORS, {
             "Content-Type": "application/javascript; charset=utf-8",
-            "Cache-Control": "public, max-age=3600"
+            "Cache-Control": "public, max-age=3600",
+            "X-Content-Type-Options": "nosniff"
           })
         });
       }
