@@ -1,6 +1,6 @@
 name = "xiessyy-blog"
 main = "worker.js"
-compatibility_date = "2026-12-19"
+compatibility_date = "2024-09-23"
 send_metrics = false
 migrations_dir = "migrations"
 
