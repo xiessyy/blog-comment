@@ -92,7 +92,7 @@ async function isAdmin(req, env) {
   if (dot < 1) return false;
   var exp = Number(tok.slice(0, dot));
   if (!exp || exp < Date.now()) return false;
-  return (await sign(env, "admin|" + exp)) === tok.slice(dot + 1);
+  return (await sign(env, "admin|v2|" + exp)) === tok.slice(dot + 1);
 }
 
 /* ---------- 列表 ---------- */
@@ -205,7 +205,7 @@ async function adminLogin(req, env) {
   }
   await env.DB.prepare("DELETE FROM admin_login_attempts WHERE ip=?").bind(ip).run();
   var exp = Date.now() + 24 * 3600 * 1000;
-  var sig = await sign(env, "admin|" + exp);
+  var sig = await sign(env, "admin|v2|" + exp);
   return json({ ok: true, token: exp + "." + sig });
 }
 
